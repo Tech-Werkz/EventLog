@@ -1,7 +1,7 @@
 {
   "name": "Event Log",
   "shortName": "eventlog",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "author": "Ryan Blenis; fork by v3DJG6GL; Enhanced by Tech-Werkz",
   "description": "A live-only event log plugin to view the Windows event log or Linux journal of each endpoint (nothing is stored)",
   "hasAdminPanel": true,

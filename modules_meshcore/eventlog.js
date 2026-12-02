@@ -1,15 +1,30 @@
 /** 
-* @description MeshCentral event log plugin
+* @description MeshCentral event log plugin (agent side)
 * @author Ryan Blenis
 * @copyright 
 * @license Apache-2.0
+*
+* Everything in this file runs on the endpoint, as SYSTEM / root, and is written for the agent's
+* duktape engine: ES5 only (no arrow functions, let/const, template literals, spread, Object.assign
+* or Array.prototype.includes).
+*
+* WHO MAY TALK TO THIS MODULE
+* MeshCentral calls consoleaction(args, rights, sessionid, parent) from three places:
+*   1. The server's own plugin code, over the authenticated agent connection. The plugin sends
+*      rights:true and sessionid:true. Nobody else can produce those two values: when MeshCentral
+*      forwards a *user's* message to the agent (routeToNode) or relays a console command, it sets
+*      rights to a number and sessionid to a string. Only this origin may change the configuration
+*      or hand out tickets.
+*   2. A relay tunnel (protocol 7) that a user's browser opened. MeshCentral passes rights = null and
+*      sessionid = null and `parent` is the tunnel socket. The payload is whatever the browser sent,
+*      and the relay only checks the user's remote-control rights on the device, NOT the plugin
+*      permissions. So the only thing a tunnel may do is ask for live events, and only with a ticket
+*      the server issued after it checked the "Event Log: Live Tab" permission.
+*   3. The agent console and routeToNode (numeric rights): refused, with no side effects.
+* Anything else is ignored.
 */
 
 "use strict";
-var mesh;
-var _sessionid;
-var isWsconnection = false;
-var wscon = null;
 var debug_flag = false;
 
 var dbg = function(str) {
@@ -21,44 +36,139 @@ var dbg = function(str) {
     logStream.end('\n');
 }
 
+var store = function() { return require('SimpleDataStore').Shared(); };
 
-var sendlogCallback = function (retObj) {
-  if (retObj.stdout.length > 0) {
-      if (!isWsconnection)
-      mesh.SendCommand({ 
-          "action": "plugin", 
-          "plugin": "eventlog",
-          "pluginaction": "sendlog",
-          "data": JSON.stringify(retObj.stdout), 
-          "sessionid": _sessionid,
-          "tag": "console"
-      });
-  }
-};
+// ------------------------------------------------------------------
+//  Tickets: the server's proof that a user holds the Live Tab permission
+// ------------------------------------------------------------------
+var TICKET_RE = /^[0-9a-f]{32,128}$/;
+var TICKET_MAX = 64;                 // tickets kept at once
+var TICKET_TTL_DEFAULT = 120;        // seconds
+var TICKET_TTL_MAX = 600;            // seconds: the longest life the agent accepts, whatever the server says
+var tickets = {};                    // ticket -> expiry (ms). Memory only: an agent restart drops them.
 
-var getlogCallback = function (output) { 
-    if (output.stderr.length > 0) {
-        if (!isWsconnection) sendConsoleText(output.stderr);
-    }
-    var lines = output.stdout.trim().split('\r\n');
-    for (var i in lines) {
-        if (!isWsconnection) sendConsoleText(lines[i]);
-    }
-    if (isWsconnection) {
-        var response = {};
-        var db = require('SimpleDataStore').Shared();
-        var cfg = getEventLogConfig();
-        response.uid = cfg.uid;
-        response.cfg = cfg;
-        response.data = JSON.parse(output.stdout);
-        wscon.write(new Buffer(JSON.stringify(response)));
+var purgeTickets = function(now) {
+    for (var t in tickets) {
+        var left = tickets[t] - now;
+        if (left <= 0 || left > (TICKET_TTL_MAX * 1000)) delete tickets[t];   // expired, or the clock moved backwards
     }
 };
+var addTicket = function(t, ttl) {
+    if (typeof t != 'string' || !TICKET_RE.test(t)) return false;
+    ttl = Number(ttl);
+    if (!(ttl > 0)) ttl = TICKET_TTL_DEFAULT;
+    if (ttl > TICKET_TTL_MAX) ttl = TICKET_TTL_MAX;
+    var now = Date.now();
+    purgeTickets(now);
+    var keys = Object.keys(tickets);
+    if (keys.length >= TICKET_MAX) delete tickets[keys[0]];   // oldest first
+    tickets[t] = now + (ttl * 1000);
+    return true;
+};
+var ticketValid = function(t) {
+    if (typeof t != 'string' || !TICKET_RE.test(t)) return false;
+    purgeTickets(Date.now());
+    return Object.prototype.hasOwnProperty.call(tickets, t);
+};
 
+// ------------------------------------------------------------------
+//  Configuration (set by the server only, and validated here as well: parts of it end up in a
+//  PowerShell command line on Windows)
+// ------------------------------------------------------------------
+var LOG_NAME_RE = /^[A-Za-z0-9 ._\/\-+*?()]{1,200}$/;   // no quotes, $, backtick, ;, |, &, <, >, braces, backslash or comma
+var CATEGORY_NAMES = ['System', 'Application', 'Kernel', 'Auth', 'Cron', 'Daemon', 'Audit'];
+
+var getDefaultConfig = function() {
+    return {
+        id: '',
+        name: 'Default',
+        liveLogs: 'Application,System',
+        liveNum: 100,
+        liveEntryTypes: [2,3],
+        liveCategories: [],
+        liveCategoriesMode: 'exclude',
+        liveSources: '',
+        liveSourcesMode: 'exclude'
+    };
+};
+var stripCtl = function(s) { return String(s).replace(/[\x00-\x1f\x7f]/g, ''); };
+
+// returns a clean config object, or null when `raw` is not a config at all. Invalid parts are dropped, not repaired.
+var cleanConfig = function(raw) {
+    var c = raw;
+    if (typeof c == 'string') { try { c = JSON.parse(c); } catch (e) { return null; } }
+    if (c == null || typeof c != 'object' || c instanceof Array) return null;
+    var out = getDefaultConfig(), i;
+    if (c.name != null) out.name = stripCtl(c.name).substring(0, 64);
+    if (c.liveLogs != null) {
+        var names = String(c.liveLogs).split(','), logs = [];
+        for (i = 0; i < names.length && logs.length < 32; i++) {
+            var n = names[i].replace(/^\s+|\s+$/g, '');
+            if (LOG_NAME_RE.test(n)) logs.push(n);
+        }
+        if (logs.length > 0) out.liveLogs = logs.join(',');
+    }
+    var num = Math.floor(Number(c.liveNum));
+    if (num > 0) out.liveNum = (num > 1000) ? 1000 : num;
+    if (c.liveEntryTypes instanceof Array) {
+        var lv = [], seen = {};
+        for (i = 0; i < c.liveEntryTypes.length; i++) {
+            var v = c.liveEntryTypes[i];
+            if (!((typeof v == 'number') || (typeof v == 'string' && /^[0-5]$/.test(v)))) continue;
+            v = Number(v);
+            if (v >= 0 && v <= 5 && Math.floor(v) == v && !seen[v]) { seen[v] = true; lv.push(v); }
+        }
+        out.liveEntryTypes = lv;   // empty = no level filter
+    }
+    var cats = (c.liveCategories instanceof Array) ? c.liveCategories : String(c.liveCategories == null ? '' : c.liveCategories).split(',');
+    var catOut = [];
+    for (i = 0; i < cats.length; i++) {
+        var cn = String(cats[i]).replace(/^\s+|\s+$/g, '').toLowerCase();
+        for (var k = 0; k < CATEGORY_NAMES.length; k++) {
+            if (CATEGORY_NAMES[k].toLowerCase() == cn && catOut.indexOf(CATEGORY_NAMES[k]) < 0) catOut.push(CATEGORY_NAMES[k]);
+        }
+    }
+    out.liveCategories = catOut;
+    out.liveCategoriesMode = (String(c.liveCategoriesMode).toLowerCase() == 'include') ? 'include' : 'exclude';
+    if (c.liveSources != null) out.liveSources = stripCtl(c.liveSources).substring(0, 2000);
+    out.liveSourcesMode = (String(c.liveSourcesMode).toLowerCase() == 'include') ? 'include' : 'exclude';
+    return out;
+};
+
+var storeConfig = function(raw) {
+    var cfg = cleanConfig(raw);
+    if (cfg == null) return false;
+    var txt = JSON.stringify(cfg);
+    try {
+        var s = store();
+        if (s.Get('pluginEventLog_cfg') != txt) s.Put('pluginEventLog_cfg', txt);   // the ticket refresh repeats it: do not rewrite the file every time
+    } catch (e) { dbg('storeConfig ' + e); return false; }
+    return true;
+};
+
+var getEventLogConfig = function() {
+    var txt = null;
+    try { txt = store().Get('pluginEventLog_cfg'); } catch (e) { }
+    if (txt == '' || txt == null) return getDefaultConfig();
+    var cfg = cleanConfig(txt);   // also cleans whatever an older version stored
+    return (cfg == null) ? getDefaultConfig() : cfg;
+};
+
+// ------------------------------------------------------------------
+//  Temp files and the Windows collector
+// ------------------------------------------------------------------
+var getTmpFileNames = function() {
+    var fns = store().Get('pluginEventLog_tmpfns');
+    if (fns == '' || fns == null) return [];
+    try {
+        fns = JSON.parse(fns);
+    } catch (e) { return []; }
+    return fns;
+};
 var pushTmpFile = function(fn) {
     var fns = getTmpFileNames();
     fns.push({ name: fn, time:  Math.floor(new Date() / 1000) })
-    db.Put('pluginEventLog_tmpfns', fns);
+    store().Put('pluginEventLog_tmpfns', fns);
     dbg('Pushed tmp ' + fn)
 };
 var popTmpFile = function(fn) { // remove tmp file and other (possibly orphaned) files older than 120 sec
@@ -75,57 +185,46 @@ var popTmpFile = function(fn) { // remove tmp file and other (possibly orphaned)
         }
     });
     dbg('tmpfns written ' + newFns)
-    db.Put('pluginEventLog_tmpfns', newFns);
+    store().Put('pluginEventLog_tmpfns', newFns);
 };
-var runPwshCollector = function(func, passedParams) {
-    var defaultParams = {
-        fromLog: 'Application',
-        num: 10,
-        entryType: 'Error,Warning',
-        convertToJson: true,
-        sinceTime: null,
-        entryTypeNum: null
-    };
-    // duktape may not provide Object.assign: merge manually
-    var params = {};
-    for (var dk in defaultParams) { params[dk] = defaultParams[dk]; }
-    for (var pk in passedParams) { if (passedParams[pk] !== undefined) params[pk] = passedParams[pk]; }
-    var fileRand = Math.random().toString(32).replace('0.', '');
-    var fileName = 'psout'+fileRand+'.txt';
-    var convertToJsonText = '';
+
+// At most MAX_COLLECTORS PowerShell / journalctl runs in flight at once; more are dropped, not queued. A run that never
+// finishes (a hung child process) stops counting after 5 minutes, so it cannot use up the slots for good.
+var MAX_COLLECTORS = 8;
+var collectors = {}, collectorSeq = 0;
+var takeCollectorSlot = function() {
+    var now = Date.now(), n = 0, k;
+    for (k in collectors) { if ((now - collectors[k]) > 300000) delete collectors[k]; else n++; }
+    if (n >= MAX_COLLECTORS) return 0;
+    collectorSeq++; collectors[collectorSeq] = now;
+    return collectorSeq;
+};
+var freeCollectorSlot = function(id) { delete collectors[id]; };
+
+// p = { logs: [names that passed LOG_NAME_RE], num: integer, levels: [integers 0-5], sinceTime: integer | null }
+// Nothing from the caller reaches the command line except those validated values.
+var runPwshCollector = function(func, p) {
+    var slot = takeCollectorSlot();
+    if (slot == 0) { dbg('collector limit reached'); return; }
+    var fileName = 'psout' + Math.random().toString(32).replace('0.', '') + '.txt';
     var sinceTimePre = '';
     var sinceTimeStr = '';
-    if (params.sinceTime != null) {
-        sinceTimePre = '$sinceTime = (Get-Date 01.01.1970)+([System.TimeSpan]::fromseconds('+Number(params.sinceTime-1)+'));';
+    if (p.sinceTime != null) {
+        sinceTimePre = '$sinceTime = (Get-Date 01.01.1970)+([System.TimeSpan]::fromseconds(' + Math.floor(Number(p.sinceTime) - 1) + '));';
         sinceTimeStr = 'StartTime=$sinceTime;';
     }
-    var entryTypes = {
-      'LogAlways': 0,
-      'Critial': 1,
-      'Error': 2,
-      'Warning': 3,
-      'Info': 4,
-      'Verbose': 5
-    };
-    var entryTypeCodes = [];
-    if (params.entryTypeNum === null) {
-        var etObj = params.entryType.split(',');
-        for (var i in etObj) {
-            entryTypeCodes.push(entryTypes[etObj[i]]); 
-        }
-    } else {
-        entryTypeCodes = params.entryTypeNum;
-    }
-    if (params.convertToJson) {
-      convertToJsonText = " | convertTo-JSON -Compress"
-    }
+    var levelStr = (p.levels.length > 0) ? ('; Level=' + p.levels.join(',')) : '';
+    var script = sinceTimePre + "Get-WinEvent -FilterHashTable @{" + sinceTimeStr + "LogName='" + p.logs.join("','") + "'" + levelStr + "} -MaxEvents " + Math.floor(Number(p.num)) +
+                 " | Select-Object LogName, Level, TimeCreated, ProviderName, Message, Id | convertTo-JSON -Compress | Out-File " + fileName + " -Encoding UTF8";
     var ret = {};
     pushTmpFile(fileName);
-    ret.child = require('child_process').execFile("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",["-command \""+sinceTimePre+"Get-WinEvent -FilterHashTable @{"+sinceTimeStr+"LogName='"+params.fromLog.split(',').join("','")+"'; Level="+entryTypeCodes.join(',')+"} -MaxEvents "+params.num+" | Select-Object LogName, Level, TimeCreated, ProviderName, Message, Id "+convertToJsonText+" | Out-File "+fileName+" -Encoding UTF8\""]);
+    try {
+        ret.child = require('child_process').execFile("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", ["-command \"" + script + "\""]);
+    } catch (e) { freeCollectorSlot(slot); throw e; }
     ret.child.stdout.str = ''; ret.child.stdout.on('data', function (c) { this.str += c.toString(); });
     ret.child.stderr.str = ''; ret.child.stderr.on('data', function (c) { this.str += c.toString(); });
-    //ret.child.on('exit', func(ret));
     ret.child.on('exit', function (code) {
+        freeCollectorSlot(slot);
         var o = {};
         o.stdout = this.stdout.str;
         o.stderr = this.stderr.str;
@@ -138,7 +237,7 @@ var runPwshCollector = function(func, passedParams) {
                 func(o);
             }
             popTmpFile(fileName);
-            dbg('Running powershell: '+sinceTimePre+"Get-WinEvent -FilterHashTable @{"+sinceTimeStr+"LogName='"+params.fromLog.split(',').join("','")+"'; Level="+entryTypeCodes.join(',')+"} -MaxEvents "+params.num+" | Select-Object LogName, Level, TimeCreated, ProviderName, Message, Id "+convertToJsonText+" | Out-File "+fileName);
+            dbg('Running powershell: ' + script);
         } catch (e) {
             dbg('Powershell run error: '+e.stack);
         }
@@ -146,14 +245,22 @@ var runPwshCollector = function(func, passedParams) {
     });
 };
 
+// the reply of one Windows query, written to the tunnel it came from
+var sendWinReply = function(con, cfg, o) {
+    var data;
+    try { data = JSON.parse(o.stdout); } catch (e) { dbg('Powershell output was not JSON: ' + e); return; }
+    try { con.write(new Buffer(JSON.stringify({ cfg: cfg, data: data }))); } catch (e) { dbg('tunnel write failed: ' + e); }
+};
+
+var PLAT = (process.platform == 'win32') ? 'win32' : ((process.platform == 'linux') ? 'linux' : null);
+var linuxCaps = null;      // { journalctl, jver, persistent, audit, dmesgJson, files: [] }
+var linuxTmpDir = null;
+
 // ------------------------------------------------------------------
 //  Linux (systemd-journald) support
 //  duktape is ES5-only here: no arrow functions, let, template
 //  literals, spread, Object.assign or Array.prototype.includes.
 // ------------------------------------------------------------------
-var PLAT = (process.platform == 'win32') ? 'win32' : ((process.platform == 'linux') ? 'linux' : null);
-var linuxCaps = null;      // { journalctl, jver, persistent, audit, dmesgJson, files: [] }
-var linuxTmpDir = null;
 
 var pickTmpDir = function() {
     if (linuxTmpDir != null) return linuxTmpDir;
@@ -316,23 +423,25 @@ var parseJournalNdjson = function(txt, params) {
 
 // build and run one journalctl query. func({events})
 var runJournalCollector = function(func, passedParams) {
-    var params = { num: 200, priorities: null, sinceSec: null, unit: null, kernelOnly: false, boot: false, facility: null, transport: null, catFilter: null, catRules: null, srcRules: null };
+    var params = { num: 200, priorities: null, sinceSec: null, kernelOnly: false, boot: false, facility: null, transport: null, catFilter: null, catRules: null, srcRules: null };
     for (var pk in passedParams) { if (passedParams[pk] !== undefined && passedParams[pk] !== null) params[pk] = passedParams[pk]; }
+    var slot = takeCollectorSlot();
+    if (slot == 0) { dbg('collector limit reached'); return; }
     var fileName = pickTmpDir() + '/evljout' + Math.random().toString(32).replace('0.', '') + '.txt';
     pushTmpFile(fileName);
-    var cmd = 'journalctl --no-pager -o json';
+    var cmd = 'umask 077; set -C; journalctl --no-pager -o json';   // umask: owner-only file; noclobber: the redirect below refuses an existing file or symlink
     if (linuxCaps != null && linuxCaps.jver >= 236) cmd += ' --output-fields=MESSAGE,PRIORITY,SYSLOG_IDENTIFIER,SYSLOG_FACILITY,_PID,_COMM,_SYSTEMD_UNIT,_TRANSPORT,_BOOT_ID';
     cmd += ' -r -n ' + (Number(params.num) || 200);
     if (params.sinceSec != null) cmd += ' --since "@' + Math.floor(Number(params.sinceSec)) + '"';
     if (params.boot) cmd += ' -b';
     if (params.priorities != null) { var mx = 0; for (var i = 0; i < params.priorities.length; i++) { if (params.priorities[i] > mx) mx = params.priorities[i]; } cmd += ' -p ' + mx; } // -p N = 0..N prefilter; exact set applied in the parser
     if (params.kernelOnly) cmd += ' -k';
-    if (params.unit != null) cmd += ' -u "' + shSanitize(params.unit) + '"';
     if (params.facility != null && linuxCaps != null && linuxCaps.jver >= 232) cmd += ' --facility=' + shSanitize(params.facility);
     if (params.transport != null) cmd += ' ' + shSanitize('_TRANSPORT=' + params.transport);
     cmd += ' | head -n 2100 | head -c 8388608 > ' + fileName; // hard output bounds; journalctl errors stay on stderr
     dbg('Running journalctl: ' + cmd);
     shRun(cmd, function (o) {
+        freeCollectorSlot(slot);
         try {
             var txt = '';
             try { txt = require('fs').readFileSync(fileName).toString(); } catch (fe) { }
@@ -346,191 +455,101 @@ var runJournalCollector = function(func, passedParams) {
     });
 };
 
+// ------------------------------------------------------------------
+//  Entry point (see the header: this is where the three callers are told apart)
+// ------------------------------------------------------------------
 function consoleaction(args, rights, sessionid, parent) {
-        isWsconnection = false;
-        wscon = parent;
-        var _sessionid = sessionid;
-        if (typeof args['_'] == 'undefined') {
-          args['_'] = [];
-          args['_'][1] = args.pluginaction;
-          args['_'][2] = null;
-          args['_'][3] = null;
-          args['_'][4] = null;
-          isWsconnection = true;
-        }
-        
-        if (PLAT == null) {
-            if (isWsconnection) {
-                parent.write(new Buffer(JSON.stringify({ctrlChannel: "102938", type: "close"})));
-            }
-            return "Eventlog is only available on Windows and Linux endpoints.";
-        }
-        
-        var fnname = args['_'][1];
-        mesh = parent;
-        
-        switch (fnname) {
-          case 'serviceCheck': {
-              // null function- simply can be called to load the plugin and make sure the timer is running
-              if (PLAT == 'linux' && linuxCaps == null) { try { probeLinuxCaps(function () { }); } catch (e) { } }
-              break;
-          }
-          case 'getlog': {
-              if (PLAT == 'linux') return "On Linux endpoints, use the Event Log tab on the device page.";
-              var ret = {};
+    if (args == null || typeof args != 'object') return;
 
-              var data, fromLog = 'Application', num = 10, entryType = 'Error,Warning', convertToJson = true;
-              var convertToJsonText = '';
-              
-              if (args['_'][2]) {
-                fromLog = args['_'][2];
-              }
-              if (args['_'][3]) {
-                num = args['_'][3];
-              }
-              if (args['_'][4]) {
-                entryType = args['_'][4];
-              }
-              if (args['_'][5]) {
-                convertToJson = args['_'][5];
-              }
-              if (convertToJson) {
-                convertToJsonText = " | convertTo-JSON"
-              }
-            
-              runPwshCollector(getlogCallback, {fromLog: fromLog, num: num, entryType: entryType, convertToJson: convertToJson});
-            
-              return "Getting logs. Please wait...";
-          break; 
-          }
-          case 'sendlog': {
-            if (PLAT == 'linux') return "On Linux endpoints, use the Event Log tab on the device page.";
-            var ret = {};
-            
-            var data, fromLog = 'Application', num = 10, entryType = 'Error,Warning';
-            if (args['_'][2]) {
-              fromLog = args['_'][2];
-            }
-            if (args['_'][3]) {
-              num = args['_'][3];
-            }
-            if (args['_'][4]) {
-              entryType = args['_'][4];
-            }
-            if (args['_'][5]) {
-              convertToJson = args['_'][5];
-            }
-            
-            runPwshCollector(sendlogCallback, {fromLog: fromLog, num: num, entryType: entryType, convertToJson: convertToJson});
-            
-            return "Sending logs.";
-          break; 
-        }
-        case 'getlivelogs': {
-            var db = require('SimpleDataStore').Shared();
-            var cfg = getEventLogConfig();
-            var logList = String(cfg.liveLogs).split(',');
-            var num = Number(args.num);
-            if (isNaN(num) || num <= 0) num = Number(cfg.liveNum) || 100;
-            if (num > 1000) num = 1000;
-            var entryTypes = cfg.liveEntryTypes || [2,3];
-            if (PLAT == 'linux') {
-                var lxWs = isWsconnection, lxCon = wscon; // capture: the callback runs after consoleaction returned
-                var lxSince = (args.since != null && !isNaN(Number(args.since))) ? (Number(args.since) + 1) : null;
-                var lxSel = (args.lsel != null) ? String(args.lsel) : '';
-                probeLinuxCaps(function (caps) {
-                    var reply = function (events) {
-                        if (!lxWs || lxCon == null) return;
-                        try { lxCon.write(new Buffer(JSON.stringify({ uid: cfg.uid, cfg: cfg, os: 'linux', caps: caps, data: events }))); } catch (e) { dbg('live reply error ' + e); }
-                    };
-                    if (!caps.journalctl) {
-                        reply([{ LogName: 'System', Level: 3, Priority: 4, TimeCreated: '/Date(' + new Date().getTime() + ')/', ProviderName: 'eventlog-plugin', Unit: '', Transport: '', BootId: '', Id: '',
-                                 Message: 'systemd-journald was not found on this endpoint. Flat-file /var/log support is planned for a later plugin version.' }]);
-                        return;
-                    }
-                    var p = { num: num, priorities: levelsToPriorities(entryTypes), sinceSec: lxSince,
-                              catRules: evlRules(cfg.liveCategories, cfg.liveCategoriesMode), srcRules: evlRules(cfg.liveSources, cfg.liveSourcesMode) };
-                    if (lxSel == 'kernel') p.kernelOnly = true;
-                    else if (lxSel == 'auth') { p.facility = 'auth,authpriv'; p.catFilter = 'Auth'; }
-                    else if (lxSel == 'audit') { p.transport = 'audit'; p.catFilter = 'Audit'; }
-                    else if (lxSel == 'boot') p.boot = true;
-                    else if (lxSel.substring(0, 5) == 'unit:') p.unit = lxSel.substring(5);
-                    try { runJournalCollector(function (res) { reply(res.events); }, p); } catch (e) { dbg('getlivelogs linux error ' + e); }
-                });
+    var fromServer = (rights === true && sessionid === true);
+    var fromTunnel = (!fromServer && rights === null && sessionid === null && parent != null && typeof parent.write == 'function' && typeof args['_'] == 'undefined');
+    if (!fromServer && !fromTunnel) {
+        // agent console, routeToNode, anything else: no side effects at all
+        return 'The Event Log can only be used from the Event Log tab of the device page.';
+    }
+
+    if (PLAT == null) {
+        if (fromTunnel) { try { parent.write(new Buffer(JSON.stringify({ctrlChannel: "102938", type: "close"}))); } catch (e) { } }
+        return;
+    }
+
+    // ---- the server (trusted) ----
+    if (fromServer) {
+        switch (args.pluginaction) {
+            case 'serviceCheck': {
+                // null function- simply can be called to load the plugin
+                if (PLAT == 'linux' && linuxCaps == null) { try { probeLinuxCaps(function () { }); } catch (e) { } }
                 break;
             }
-            var sinceTime = null;
-            if (args.since != null && !isNaN(Number(args.since))) {
-                // args.since is UTC seconds; the collector builds its StartTime from local 1970-01-01, so shift by the local offset
-                sinceTime = Number(args.since) - (new Date().getTimezoneOffset() * 60) + 1;
-            }
-            // One query per log, each with its own -MaxEvents budget. Collapsing them into a single
-            // Get-WinEvent over a LogName array would use one process instead of two, but -MaxEvents
-            // then applies to the combined result: a burst in one log can crowd the other out of the
-            // batch entirely, and since the next request resumes after the newest event received,
-            // those entries would never appear in the Live view. The live collector only runs while
-            // the Event Log tab is actually on screen (see elTabVisible in eventlog.js), which is
-            // where the real cost was.
-            try { 
-              for (var i in logList) {
-                runPwshCollector(getlogCallback, {'fromLog': logList[i], 'num': num, 'entryTypeNum': entryTypes, 'convertToJson': true, 'sinceTime': sinceTime});
-              }
-            } catch(e) { dbg('getlivelogs error '+e); }
-            break;
-        }
-        case 'setConfigBlob': {
-            if (PLAT == 'linux') {
-                linuxCaps = null; // config changed: re-probe capabilities
-                try { probeLinuxCaps(function () { }); } catch (e) { }
-                try {
-                    var lxdb = require('SimpleDataStore').Shared();
-                    lxdb.Put('pluginEventLog_cfg', args.cfg);
-                    dbg('setting config (linux) ' + args.cfg);
-                } catch (e) { dbg('setconfigBlob (linux) ' + e); }
+            case 'setConfigBlob': {
+                if (storeConfig(args.cfg) && PLAT == 'linux') {
+                    linuxCaps = null; // config changed: re-probe capabilities
+                    try { probeLinuxCaps(function () { }); } catch (e) { }
+                }
                 break;
             }
-            try {
-                var db = require('SimpleDataStore').Shared();
-                var cfg = args.cfg;
-                db.Put('pluginEventLog_cfg', cfg);
-                dbg('setting config '+cfg);
-            } catch (e) { dbg('setconfigBlob '+e); }
-          break;
+            case 'allowTicket': {
+                // issued after the server checked the user's Live Tab permission; carries the current config set
+                if (addTicket(args.ticket, args.ttl) && args.cfg != null) storeConfig(args.cfg);
+                break;
+            }
+            default: break;
         }
-      }
-}
+        return;
+    }
 
-function getEventLogConfig() {
-    var cfg = db.Get('pluginEventLog_cfg');
-    if (cfg == '' || cfg == null) return getDefaultConfig();
+    // ---- a tunnel (the browser decides the payload): live events, with a ticket, and nothing else ----
+    if (args.pluginaction != 'getlivelogs') return;
+    var con = parent;
+    if (!ticketValid(args.ticket)) {
+        try { con.write(new Buffer(JSON.stringify({ denied: true }))); } catch (e) { }
+        return;
+    }
+    var cfg = getEventLogConfig();
+    var num = Math.floor(Number(args.num));
+    if (!(num > 0)) num = cfg.liveNum;
+    if (num > 1000) num = 1000;
+    var since = (args.since != null && isFinite(Number(args.since)) && Number(args.since) >= 0) ? Math.floor(Number(args.since)) : null;   // UTC seconds
+
+    if (PLAT == 'linux') {
+        var lxSince = (since != null) ? (since + 1) : null;
+        var lxSel = (typeof args.lsel == 'string') ? args.lsel : '';
+        probeLinuxCaps(function (caps) {
+            var reply = function (events) {
+                try { con.write(new Buffer(JSON.stringify({ cfg: cfg, os: 'linux', caps: caps, data: events }))); } catch (e) { dbg('live reply error ' + e); }
+            };
+            if (!caps.journalctl) {
+                reply([{ LogName: 'System', Level: 3, Priority: 4, TimeCreated: '/Date(' + new Date().getTime() + ')/', ProviderName: 'eventlog-plugin', Unit: '', Transport: '', BootId: '', Id: '',
+                         Message: 'systemd-journald was not found on this endpoint. Flat-file /var/log support is planned for a later plugin version.' }]);
+                return;
+            }
+            var p = { num: num, priorities: levelsToPriorities(cfg.liveEntryTypes), sinceSec: lxSince,
+                      catRules: evlRules(cfg.liveCategories, cfg.liveCategoriesMode), srcRules: evlRules(cfg.liveSources, cfg.liveSourcesMode) };
+            if (lxSel == 'kernel') p.kernelOnly = true;
+            else if (lxSel == 'auth') { p.facility = 'auth,authpriv'; p.catFilter = 'Auth'; }
+            else if (lxSel == 'audit') { p.transport = 'audit'; p.catFilter = 'Audit'; }
+            else if (lxSel == 'boot') p.boot = true;
+            try { runJournalCollector(function (res) { reply(res.events); }, p); } catch (e) { dbg('getlivelogs linux error ' + e); }
+        });
+        return;
+    }
+
+    // Windows. args.since is UTC seconds; the collector builds its StartTime from local 1970-01-01, so shift by the local offset
+    var sinceTime = (since != null) ? (since - (new Date().getTimezoneOffset() * 60) + 1) : null;
+    // One query per log, each with its own -MaxEvents budget. Collapsing them into a single
+    // Get-WinEvent over a LogName array would use one process instead of two, but -MaxEvents
+    // then applies to the combined result: a burst in one log can crowd the other out of the
+    // batch entirely, and since the next request resumes after the newest event received,
+    // those entries would never appear in the Live view. The live collector only runs while
+    // the Event Log tab is actually on screen (see elTabVisible in eventlog.js), which is
+    // where the real cost was.
+    var logList = cfg.liveLogs.split(',');
+    var onReply = function (o) { sendWinReply(con, cfg, o); };
     try {
-        cfg = JSON.parse(cfg);
-    } catch (e) { return getDefaultConfig(); }
-    return cfg;
-}
-
-function getTmpFileNames() {
-    var fns = db.Get('pluginEventLog_tmpfns');
-    if (fns == '' || fns == null) return [];
-    try {
-        fns = JSON.parse(fns);
-    } catch (e) { return []; }
-    return fns;
-}
-
-function getDefaultConfig() {
-    return {
-     id: '',
-     name: 'Default',
-     liveLogs: 'Application,System',
-     liveNum: 100,
-     liveEntryTypes: [2,3]
-   };
-}
-
-function sendConsoleText(text, sessionid) {
-    if (typeof text == 'object') { text = JSON.stringify(text); }
-    mesh.SendCommand({ "action": "msg", "type": "console", "value": text, "sessionid": sessionid });
+        for (var i = 0; i < logList.length; i++) {
+            runPwshCollector(onReply, { logs: [logList[i]], num: num, levels: cfg.liveEntryTypes, sinceTime: sinceTime });
+        }
+    } catch (e) { dbg('getlivelogs error ' + e); }
 }
 
 module.exports = { consoleaction : consoleaction };

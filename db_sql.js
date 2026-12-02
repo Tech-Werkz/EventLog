@@ -217,7 +217,7 @@ module.exports.install = function (obj, meshserver, kind, shared) {
                     docs.forEach(function (d) {
                         var id = null, extra = null, doc = Object.assign({}, d);
                         delete doc._id;
-                        if (d.type == 'configSet') { id = String(d._id); extra = d.uid || null; }        // keep the id: assignments point at it
+                        if (d.type == 'configSet') { id = String(d._id); extra = null; }        // keep the id: assignments point at it
                         else if (d.type == 'assignedConfig') { id = 'assign:' + d.asset; extra = d.asset; }
                         else return;   // nodeMeta / db_version belonged to event storage and are not needed
                         n++;
@@ -275,8 +275,7 @@ module.exports.install = function (obj, meshserver, kind, shared) {
             var id = (cur != null) ? cur._id : newId();
             delete doc._id;
             doc.type = 'configSet';
-            doc.uid = Math.random().toString(32).replace('0.', '');   // invalidates the config the agents hold
-            return putDoc(id, 'configSet', doc.uid, doc).then(function () { return { insertedId: id }; });
+            return putDoc(id, 'configSet', null, doc).then(function () { return { insertedId: id }; });
         });
     };
     obj.updateConfig = function (id, args) {
@@ -285,20 +284,14 @@ module.exports.install = function (obj, meshserver, kind, shared) {
             var doc = Object.assign({}, cur || {}, args);
             delete doc._id;
             doc.type = 'configSet';
-            doc.uid = Math.random().toString(32).replace('0.', '');
             var realId = (id == '_new' || cur == null) ? newId() : id;
-            return putDoc(realId, 'configSet', doc.uid, doc).then(function () { return { insertedId: realId }; });
+            return putDoc(realId, 'configSet', null, doc).then(function () { return { insertedId: realId }; });
         });
     };
     obj.deleteConfigSet = function (id) {
         return ready().then(function () {
             return D.query('DELETE FROM ' + T_SET + ' WHERE id = ' + D.ph(1) + ' AND type = ' + D.ph(2), [id, 'configSet']);
         }).then(function (r) { return r.affected; });
-    };
-    obj.checkConfigAuth = function (uid) {
-        return ready().then(function () {
-            return D.query('SELECT COUNT(*) AS n FROM ' + T_SET + ' WHERE type = ' + D.ph(1) + ' AND extra = ' + D.ph(2), ['configSet', uid]);
-        }).then(function (r) { return toNum(r.rows[0] && r.rows[0].n) || 0; });
     };
     obj.assignConfig = function (configId, sel) {
         if (configId == '') configId = 'default';

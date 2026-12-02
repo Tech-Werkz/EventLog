@@ -4,6 +4,12 @@
     <script type="text/javascript">
       var configSets = {{{configSets}}};
       var configAssignments = {{{configAssignments}}};
+
+      // Device, device group and config set names are chosen by other people (device owners, group owners, endpoint hostnames)
+      // and are written into HTML below: always escape them.
+      function esc(s) {
+        return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+      }
         
       function eventLogTab (tabOption, contentId) {
           var parent = tabOption.parentElement;
@@ -196,9 +202,9 @@
                     }
                 });
                 let tpl = `<tr class="eldataRow">
-                  <td><label><input type="checkbox" name="assign[]" value="${item._id}"> ${item.name}</label></td>
+                  <td><label><input type="checkbox" name="assign[]" value="${esc(item._id)}"> ${esc(item.name)}</label></td>
                   <td>&nbsp;</td>
-                  <td>${item.currentConfigName}</td>
+                  <td>${esc(item.currentConfigName)}</td>
                 </tr>`;
                 meshRowIns.insertAdjacentHTML('beforebegin', tpl);
             }
@@ -217,11 +223,11 @@
                       })
                     }
                 });
-                item.meshName = parent.meshes[item['meshid']].name;
+                item.meshName = (parent.meshes[item['meshid']] != null) ? parent.meshes[item['meshid']].name : '';
                 let tpl = `<tr class="eldataRow">
-                  <td><label><input type="checkbox" name="assign[]" value="${item._id}"> ${item.name}</label></td>
-                  <td>${item.meshName}</td>
-                  <td>${item.currentConfigName}</td>
+                  <td><label><input type="checkbox" name="assign[]" value="${esc(item._id)}"> ${esc(item.name)}</label></td>
+                  <td>${esc(item.meshName)}</td>
+                  <td>${esc(item.currentConfigName)}</td>
                 </tr>`;
                 nodeRowIns.insertAdjacentHTML('beforeend', tpl);
             }
@@ -266,7 +272,7 @@
           }
         });
         configSets.forEach(function(i) {
-          let tpl = `<option value="${i._id}">${i.name}</option>`
+          let tpl = `<option value="${esc(i._id)}">${esc(i.name)}</option>`
           if (!i.default) {
             e1.insertAdjacentHTML('beforeend', tpl);
             e2.insertAdjacentHTML('beforeend', tpl);

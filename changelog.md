@@ -6,6 +6,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Known Issues]
 - None. Please feel free to submit an issue via [GitHub](https://github.com/ryanblenis/MeshCentral-EventLog) if you find anything.
 
+## [2.1.0] - 2026-12-01
+Security release. **Update the plugin, then restart the agents** of all devices where it was used: until an agent restarts it keeps the old module, which has the issues below.
+### Security
+- **Live requests are enforced on the endpoint, not just in the tab.** MeshCentral's relay opens a tunnel to a device for anybody with remote control rights without looking at plugin permissions, and MeshCentral can forward a user's message straight to the agent (`routeToNode`) without involving the plugin's server code. The agent used to run any plugin action from any of these callers. Now the server issues a short-lived ticket (2 minutes, random, per request of the permission check) to the agent and to the user's browser only after checking *Event Log: Live Tab*; the agent answers live requests only with a valid ticket
+- **The agent accepts configuration and tickets from the server only.** Before, a user with only remote control (or even view-only) rights could send `setConfigBlob` through a tunnel or `routeToNode`; the configured log names were pasted unescaped into a PowerShell command, so that was code execution as SYSTEM on the endpoint. Log names, entry types, counts and the rest of a config set are now validated by the server when saved and again by the agent, and nothing but validated values reaches a command line
+- **Plugin administration needs *Event Log: Manage Config*.** It used to be allowed for any user with any site administrator right bit (`siteadmin & 0xFFFFFFFF`), for the admin page and for every admin action. Admin actions also validate their input: only known config fields are stored (a saved set can no longer set `default`, `type` or its own id), assignment targets and ids are checked, the default set cannot be deleted, and an update cannot create a set
+- **The device group named by the browser is no longer trusted.** The access check took `meshid` from the request, so a user holding the Live Tab on one device group could get it for devices in another. The server now looks the device up and uses its own group; it also requires the same remote control / relay right that MeshCentral's relay asks for
+- **Stored XSS fixed (Viewer layout).** Log and source names come from the endpoint (any local user can set a journald identifier). They were HTML-escaped but then placed inside an `onclick` attribute, where the browser decodes the entities again before running the script. The facet list now passes an index, never text
+- **Stored XSS fixed (admin page).** Device, device group and config set names were written into the page unescaped, and device and group names can be changed by far less privileged users than the plugin administrator. All of them are escaped; data embedded in the page also has `>`, `&`, U+2028 and U+2029 escaped and is substituted in a single pass
+- **CSV export no longer carries spreadsheet formulas.** Event text starting with `=`, `+`, `-`, `@`, tab or carriage return gets a leading apostrophe
+- Removed the `sendlog` server action: any logged-in user could have the server deliver an arbitrary message into another user's browser session. Agents send the server nothing any more, and the server ignores anything that is not an action it lists
+- Linux: the journal output file is created owner-only and refuses to replace an existing file or symlink (it can live in `/var/tmp` or `/tmp`)
+### Removed
+- The console commands `plugin eventlog getlog` and `sendlog`. They bypassed the permissions (the console only checks MeshCentral's console right) and took unchecked arguments. Use the Event Log tab. Also gone: the `unit:` journal selector (the tab never offered it), the `uid` config check and `checkConfigAuth` (the agent never sent a `uid` any more, so it did nothing), and the unused global state of the agent module
+### Changed
+- New permission **Event Log: Manage Config** (global, denied by default). Users who administered the plugin only because of a site administrator right need it granted; full administrators are unaffected
+- Config changes reach the endpoints with each ticket, so within a refresh of an open tab. Since 2.0.0 the agent no longer reported a config version to the server, so a changed set only reached the agents when they reconnected
+- An assignment that points at a deleted config set falls back to the default set instead of leaving the agent with none
+- An empty *Entry Types* selection means "no level filter" (it used to produce an invalid PowerShell filter and no events); at most 8 PowerShell / journalctl runs are in flight per endpoint
+- Data on the tunnel that is not valid JSON is ignored; when the agent refuses a request (expired ticket, agent restarted) the tab asks for a new ticket once and repeats the request
+### Known limitations
+- The agent of the device has to be connected to the MeshCentral server the user is logged in to: with peered servers a ticket cannot reach an agent on another server
+- Users with the agent console right can run arbitrary code on a device regardless of plugin permissions
+
+## [2.0.1] - 2026-11-28
+### Changed
+- **The Event Log tab is now hidden from users who have not been granted *Event Log: Live Tab*** for the device, instead of showing a "no permission" notice inside it. When no other plugin has a tab on that device, MeshCentral's top-level *Plugins* tab is hidden as well
+- The tab is only offered once the server has confirmed the permission for that device. The check itself is unchanged (it already ran on every device refresh): on the first visit to a device the tab appears a moment after the page, and later refreshes show it immediately
+- A permission that is **revoked** while the tab is open (found by the 30 s check or the next device refresh) now removes the tab, stops its live tunnel and, if the user was looking at it, switches to another plugin tab or to the device's General panel. A permission that is **granted** while the page is open shows the tab on the next device refresh
+- The "no permission" notice and its "Check again" link are kept only as a fail-closed fallback and are not normally reachable
+- When the server's answer arrives after the device page was drawn, the tab is added with plain DOM appends instead of MeshCentral's `registerPluginTab()`, which re-parses the other plugins' tab pages (`innerHTML +=`) and would drop their listeners and state
+### Upgrade notes
+- Update the plugin and restart MeshCentral. The permission itself is unchanged: users who could use the tab before still need *Event Log: Live Tab*. Hiding the tab is a display change, not an access boundary: the existing note about console rights (`plugin eventlog getlog`) still applies
+
 ## [2.0.0] - 2026-11-21
 ### Changed
 - **The plugin is now live-only. No events are stored in any database.** The Event Log tab reads the logs straight from the device through MeshCentral's relay tunnel, only while the tab is on screen. Nothing is collected in the background any more

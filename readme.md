@@ -1,7 +1,7 @@
 # MeshCentral-EventLog
 
-*Current Version: 2.0.0
-Released: 2026-11-21*
+*Current Version: 2.1.0
+Released: 2026-12-01*
 
 Initially conceived as a proof of concept plugin for the [MeshCentral2](https://github.com/Ylianst/MeshCentral) Project to introduce extensibility into the project without requiring the MeshCentral2 project to incorporate everyone's requested changes into the main project, yet allow it to be accomplished by others. In creating this plugin, we're introducing the appropriate hooks into MeshCentral2 to allow extensibility to anyone who can write a plugin, while trying to modify the core project as little as possible.
 
@@ -16,7 +16,7 @@ Restart your MeshCentral server after making this change.
  To install, simply add the plugin configuration URL when prompted:
  `https://raw.githubusercontent.com/v3DJG6GL/MeshCentral-EventLog/master/config.json`
 
-Once installed, you'll need to update your agent cores (restart the agent) so the live view uses the new agent module.
+Once installed, you'll need to update your agent cores (restart the agent) so the live view uses the new agent module. **This matters for security as well as features:** an agent keeps running the module it already has until it restarts, and only the 2.1.0 module checks tickets (see *Permissions*). Restart the agents of all devices where the plugin was used.
 
 ## Usage
 *Live only: events are read from the device while the tab is open and are never stored. Supports Windows endpoints (Windows Event Log via PowerShell) and Linux endpoints (systemd-journald via journalctl) with a software agent installed. On Linux, events are shown in KSystemLog-style categories (System, Application, Kernel, Auth, Cron, Daemon, Audit); endpoints without systemd (e.g. Alpine, OpenWRT) are detected and flat-file /var/log support is planned.*
@@ -24,13 +24,26 @@ Once installed, you'll need to update your agent cores (restart the agent) so th
 As a proof of concept, several methods were employed to become familiar with the [MeshCentral2](https://github.com/Ylianst/MeshCentral) project. 
 
 #### Permissions
-Access to the Event Log tab is controlled with MeshCentral's plugin permissions. In MeshCentral's permissions dialog (global, device group or device level) grant **Event Log: Live Tab**. It is denied by default, so only the users you allow can use the plugin, and they also need MeshCentral rights on the device. Without the permission the live tunnel is not opened. The plugin admin page is limited to MeshCentral administrators.
+Who may view, run and manage the plugin is decided by MeshCentral's plugin permissions, nothing else. In MeshCentral's permissions dialog grant:
 
-Live is opened by the browser through MeshCentral's own relay tunnel, so its permission is enforced by the tab; a user who also has MeshCentral's console rights on a device can still run `plugin eventlog getlog` there.
+| Permission | Where to grant it | Allows |
+| --- | --- | --- |
+| **Event Log: Live Tab** | global, device group or device | Seeing the *Event Log* tab of a device and reading its events (the live view, the CSV export) |
+| **Event Log: Manage Config** | global | Opening the plugin admin page, and creating, changing, deleting and assigning config sets |
+
+Both are **denied by default**; keep the *Default* of both permissions on *Denied* in the dialog (MeshCentral treats *Inherited* as *Allowed*). For the Live Tab the user also needs MeshCentral's remote control (or relay) right on the device, the same right MeshCentral's relay asks for before it opens any tunnel to it. Full MeshCentral administrators hold every plugin permission, as for every plugin; holding *some* site administrator right is not enough (before 2.1.0 it was enough to manage the plugin).
+
+A user without **Live Tab** does not see the Event Log tab at all, and MeshCentral's own *Plugins* tab is hidden too when no other plugin has a tab on that device. The tab appears once the server has confirmed the permission, so on the first visit to a device it can show up a moment after the page. A permission that is revoked while the tab is open removes the tab within about 30 seconds (sooner on the next device refresh); a permission that is granted while the page is open shows the tab on the next device refresh (select the device again or reload).
+
+**How it is enforced.** Hiding the tab would not be enough on its own: MeshCentral's relay lets anybody with remote control rights open a tunnel to a device, and a user's browser can send anything through it. So the server decides, for every request, from the device itself (a device group named by the browser is never trusted), and only then issues a random *ticket*, valid for 2 minutes, to the agent over its authenticated connection and to the user's browser. The agent answers live requests only when they carry a valid ticket, takes configuration and tickets only from the server, and ignores everything that reaches it from a tunnel, from the agent console or from a command that MeshCentral forwards on a user's behalf. The tab renews the ticket with every permission check. Every refusal is written to the MeshCentral server log (`EVENTLOG: permission ... refused for <user>`).
+
+Good to know:
+- The device's agent has to be connected to this MeshCentral server. With several MeshCentral servers in a peered setup, a ticket cannot reach an agent that is connected to another server.
+- Users who hold MeshCentral's agent console right on a device can run arbitrary code there (`eval`), whatever plugin permissions say. The plugin permissions cannot restrict that; they decide who can use *this plugin*.
 
 #### Plugin Admin
-You can create configuration sets and assign them to nodes or meshes. Each set filters what the Live view shows, each with an Include/Exclude switch:
-- **Logs** - Windows event logs (`Application,System,Security`)
+Users with **Event Log: Manage Config** can open the plugin admin page and create configuration sets and assign them to nodes or meshes. Each set filters what the Live view shows, each with an Include/Exclude switch. What is entered is validated, on the server when it is saved and again on the endpoint: log names may only contain letters, digits, spaces and `. _ / - + * ? ( )`, and the entry count must be a whole number from 1 to 1000. Changes reach the endpoints with the next permission check of an open Event Log tab (within about a minute), and always when the tab is opened.
+- **Logs** - Windows event logs (`Application,System,Security`); at least one is required
 - **Categories (Linux)** - journald categories: System, Application, Kernel, Auth, Cron, Daemon, Audit. *Application* is program output and is usually the noisy one on desktops
 - **Sources** - source / provider names, comma-delimited, `*` wildcards (e.g. exclude `plasmashell, kwin*`). Works on both OSes
 - **Entry Types** - levels; on Linux they map onto syslog priorities (Critical 0-2, Error 3, Warning 4, Info 5-6, Verbose 7)
@@ -46,30 +59,8 @@ When viewing a remote endpoint, a new "Event Log" tab appears under the Plugins 
 - **Export** the filtered rows as CSV.
 
 #### Endpoint - Console tab
-You can see the application logs directly from the console, using the command:
+The console command `plugin eventlog getlog` was **removed in 2.1.0**. It read events through the agent console, which MeshCentral only guards with the console right, so it bypassed the permissions above, and it passed its arguments to PowerShell unchecked. Use the *Event Log* tab; export the filtered rows as CSV from there.
 
-> plugin eventlog getlog
-
-This will, by default, get the latest 10 Application Log errors and warnings.
-Advanced usages can specify in greater detail, e.g.
-
-> plugin eventlog getlog System 100 Error false
-
-Let's break that down:
-
-`plugin` informs the system that you are about to utilize a plugin call
-
-`eventlog` calls this eventlog module
-
-`System` references the requested event log set
-
-`100` is the number of entries to be returned
-
-`Error` is the type of event log (e.g. Error, Information, Warning, etc.)
-
-`false` is whether or not to return JSON formatted output, rather than truncated text
-
- 
 ## Storage
 
 The plugin does **not store events**. The only thing it saves is its configuration (config sets and their assignments), in MeshCentral's own database so it is covered by the same backup:

@@ -31,6 +31,9 @@ module.exports.eventlog = function (parent) {
       'elAccessGate',
       'elRequestAccess',
       'elRecheckAccess',
+      'elAddTab',
+      'elRemoveTab',
+      'elTicketOk',
       '_pluginPermissions',
       // new UI
       'elState',
@@ -117,7 +120,8 @@ module.exports.eventlog = function (parent) {
 
     obj._pluginPermissions = function() {
         return {
-            "deviceLiveTab": "Event Log: Live Tab"
+            "deviceLiveTab": "Event Log: Live Tab",
+            "manageConfig": "Event Log: Manage Config"
         };
     };
 
@@ -125,9 +129,9 @@ module.exports.eventlog = function (parent) {
     // Registered with MeshCentral's plugin permission system, so they appear in MeshCentral's permissions dialog
     // (global / device group / device). Default is "denied": only users on the allowed list may use the plugin.
     obj.PERMISSIONS = {
-        deviceLiveTab:    { title: 'Event Log: Live Tab',    desc: 'Can open the live event view of a device',            default: 'denied' }
+        deviceLiveTab:    { title: 'Event Log: Live Tab',      desc: 'Can open the live event view of a device',                                  default: 'denied' },
+        manageConfig:     { title: 'Event Log: Manage Config', desc: 'Can open the plugin admin page and change config sets and their assignments', default: 'denied' }
     };
-    obj.ACTION_PERMISSION = {};   // no user-initiated server action needs a permission: Live runs through the browser's own relay tunnel
     obj.registerPermissions = function() {
         if (obj._permsRegistered) return true;
         var cands = [obj.parent, obj.meshServer && obj.meshServer.pluginHandler, obj];
@@ -201,15 +205,132 @@ module.exports.eventlog = function (parent) {
             }).catch(function (e) { obj.logDenied(user, key, ctx, 'permission check threw: ' + ((e && e.message) || e)); return false; });
         } catch (e) { obj.logDenied(user, key, ctx, 'permission check threw: ' + ((e && e.message) || e)); return Promise.resolve(false); }
     };
-    // Tell the tab what this user may use on a device.
-    obj.sendAccess = function(myparent, command, grandparent) {
-        var ctx = { nodeid: command.nodeid, meshid: command.meshid };
-        var rights = true;
-        try { if (grandparent != null && typeof grandparent.GetNodeRights == 'function') rights = (grandparent.GetNodeRights(myparent.user, command.meshid, command.nodeid) != 0); } catch (e) { }
-        var check = rights ? obj.canUse(myparent.user, 'deviceLiveTab', ctx) : Promise.resolve(false);
-        return check.then(function (live) {
-            try { myparent.ws.send(JSON.stringify({ action: 'plugin', plugin: 'eventlog', method: 'onAccess', nodeid: command.nodeid, live: live })); } catch (e) { }
+    // ---- Config set validation ----------------------------------------------------------------
+    // The browser sends config sets as free-form objects and part of a set ends up in a PowerShell command line on the
+    // endpoints, so only known fields are kept and every value is checked. The agent validates again (eventlog.js,
+    // cleanConfig): keep the two in step.
+    obj.LOG_NAME_RE = /^[A-Za-z0-9 ._\/\-+*?()]{1,200}$/;      // no quotes, $, backtick, ;, |, &, <, >, braces, backslash or comma
+    obj.CATEGORY_NAMES = ['System', 'Application', 'Kernel', 'Auth', 'Cron', 'Daemon', 'Audit'];
+    obj.ID_RE = /^[A-Za-z0-9]{8,64}$/;                          // ids of config sets (MongoDB ObjectId, SQL / NeDB ids)
+    obj.NODEID_RE = /^node\/[A-Za-z0-9_.\-]*\/[A-Za-z0-9@$_+=\-]{8,128}$/;
+    obj.ASSET_RE = /^(node|mesh)\/([A-Za-z0-9_.\-]*)\/[A-Za-z0-9@$_+=\-]{8,128}$/;
+    obj.stripCtl = function(v) { return String(v).replace(/[\x00-\x1f\x7f]/g, ''); };
+    // strict: report the first problem (admin saves). Not strict: drop what is invalid (old rows, the copy sent to agents).
+    // Returns { cfg, error }; cfg only has the known fields, error is null when all is well.
+    obj.cleanConfigSet = function(raw, strict) {
+        var fail = function(msg) { return { cfg: null, error: msg }; };
+        if (raw == null || typeof raw != 'object' || Array.isArray(raw)) return fail('The configuration is not valid.');
+        var out = { name: 'Default', liveLogs: 'Application,System', liveNum: 100, liveEntryTypes: [2, 3], liveCategories: [], liveCategoriesMode: 'exclude', liveSources: '', liveSourcesMode: 'exclude' };
+        var i, v;
+        if (raw.name != null) {
+            v = obj.stripCtl(raw.name).replace(/^\s+|\s+$/g, '');
+            if (v.length >= 1 && v.length <= 64) out.name = v;
+            else if (strict) return fail('The name must be 1 to 64 characters.');
+        } else if (strict) return fail('The name must be 1 to 64 characters.');
+        if (raw.liveLogs != null) {
+            var names = String(raw.liveLogs).split(','), logs = [];
+            for (i = 0; i < names.length; i++) {
+                v = names[i].replace(/^\s+|\s+$/g, '');
+                if (v == '') continue;
+                if (obj.LOG_NAME_RE.test(v) && logs.length < 32) logs.push(v);
+                else if (strict) return fail('Logs: "' + obj.stripCtl(v).substring(0, 40) + '" is not a valid log name (letters, digits, spaces and . _ / - + * ? ( ) only).');
+            }
+            if (logs.length > 0) out.liveLogs = logs.join(',');
+            else if (strict) return fail('Logs: enter at least one log name.');
+        }
+        if (raw.liveNum != null) {
+            var n = Number(raw.liveNum), numOk = (String(raw.liveNum).replace(/\s/g, '') != '' && isFinite(n));
+            if (numOk && Math.floor(n) == n && n >= 1 && n <= 1000) out.liveNum = n;
+            else if (strict) return fail('Default entries must be a whole number from 1 to 1000.');
+            else if (numOk && Math.floor(n) >= 1) out.liveNum = Math.min(Math.floor(n), 1000);   // old rows: clamp, as the agent does
+        }
+        if (Array.isArray(raw.liveEntryTypes)) {
+            var lv = [];
+            for (i = 0; i < raw.liveEntryTypes.length; i++) {
+                v = raw.liveEntryTypes[i];
+                var okType = (typeof v == 'number' && v >= 0 && v <= 5 && Math.floor(v) == v) || (typeof v == 'string' && /^[0-5]$/.test(v));
+                if (okType) { v = Number(v); if (lv.indexOf(v) < 0) lv.push(v); }
+                else if (strict) return fail('Entry types: invalid value.');
+            }
+            out.liveEntryTypes = lv;   // empty = no level filter
+        } else if (raw.liveEntryTypes != null && strict) return fail('Entry types: invalid value.');
+        var cats = Array.isArray(raw.liveCategories) ? raw.liveCategories : (raw.liveCategories == null ? [] : (strict ? null : String(raw.liveCategories).split(',')));
+        if (cats == null) return fail('Categories: invalid value.');
+        for (i = 0; i < cats.length; i++) {
+            var cn = String(cats[i]).replace(/^\s+|\s+$/g, '').toLowerCase(), found = null;
+            for (var k = 0; k < obj.CATEGORY_NAMES.length; k++) { if (obj.CATEGORY_NAMES[k].toLowerCase() == cn) found = obj.CATEGORY_NAMES[k]; }
+            if (found != null) { if (out.liveCategories.indexOf(found) < 0) out.liveCategories.push(found); }
+            else if (strict) return fail('Categories: invalid value.');
+        }
+        var modes = ['liveCategoriesMode', 'liveSourcesMode'];
+        for (i = 0; i < modes.length; i++) {
+            if (raw[modes[i]] == null) continue;
+            v = String(raw[modes[i]]).toLowerCase();
+            if (v == 'include' || v == 'exclude') out[modes[i]] = v;
+            else if (strict) return fail('Include / exclude: invalid value.');
+        }
+        if (raw.liveSources != null) {
+            v = obj.stripCtl(raw.liveSources);
+            var parts = v.split(',');
+            for (i = 0; i < parts.length; i++) { if (parts[i].length > 200 && strict) return fail('Sources: a single name is limited to 200 characters.'); }
+            if (v.length > 2000) { if (strict) return fail('Sources: limited to 2000 characters.'); v = v.substring(0, 2000); }
+            out.liveSources = v;
+        }
+        return { cfg: out, error: null };
+    };
+    // the copy of a stored config set that agents receive (no ids, no flags, only validated fields); null when there is none
+    obj.configForAgent = function(blob) {
+        if (blob == null) return null;
+        return obj.cleanConfigSet(blob, false).cfg;
+    };
+
+    // ---- Live tab access -------------------------------------------------------------------------
+    // MeshCentral's relay opens a tunnel to a device for anybody with remote control or relay rights on it and knows nothing
+    // about plugin permissions, and the agent cannot tell which user is behind a tunnel. So the permission is enforced with
+    // a ticket: after checking "Event Log: Live Tab" the server hands the agent a random single-purpose ticket over the
+    // agent's authenticated connection and gives the same ticket to the user's browser, which has to present it with every
+    // request on the tunnel (eventlog.js refuses the request otherwise). Tickets live 2 minutes and are renewed by the tab.
+    obj.TICKET_TTL = 120;                // seconds
+    obj.RELAY_RIGHTS = 0x00200008;       // MESHRIGHT_REMOTECONTROL | MESHRIGHT_RELAY: what MeshCentral's relay itself demands before it opens a tunnel to a device
+    obj.issueTicket = function(grandparent, ctx) {
+        var agent = (grandparent != null && grandparent.wsagents != null) ? grandparent.wsagents[ctx.nodeid] : null;
+        if (agent == null) return Promise.resolve(null);   // the device is offline (or on another server): nothing to authorise
+        return Promise.resolve().then(function () { return obj.db.getConfigFor(ctx.nodeid, ctx.meshid); })
+        .catch(function (e) { console.log('EVENTLOG: could not read the config for ' + ctx.nodeid + ': ' + ((e && e.message) || e)); return null; })
+        .then(function (blob) {
+            var ticket = require('crypto').randomBytes(24).toString('hex');
+            var msg = { action: 'plugin', plugin: 'eventlog', pluginaction: 'allowTicket', nodeid: ctx.nodeid, rights: true, sessionid: true, ticket: ticket, ttl: obj.TICKET_TTL };
+            var cfg = obj.configForAgent(blob);
+            if (cfg != null) msg.cfg = cfg;   // the live view always starts with the current config set
+            try { agent.send(JSON.stringify(msg)); } catch (e) { return null; }
+            return ticket;
         });
+    };
+    // Tell the tab what this user may use on a device. Everything is decided here, from the node itself: the browser only names
+    // the node. (A meshid sent by the browser used to be trusted, which let a user borrow the rights they hold on another device group.)
+    obj.sendAccess = function(myparent, command, grandparent) {
+        var nodeid = (typeof command.nodeid == 'string' && command.nodeid.length <= 256) ? command.nodeid : null;
+        var send = function(live, ticket) {
+            if (nodeid == null) return;
+            try { myparent.ws.send(JSON.stringify({ action: 'plugin', plugin: 'eventlog', method: 'onAccess', nodeid: nodeid, live: (live === true), ticket: ticket || null })); } catch (e) { }
+        };
+        if (nodeid == null || !obj.NODEID_RE.test(nodeid) || grandparent == null || typeof grandparent.GetNodeWithRights != 'function') { send(false); return Promise.resolve(); }
+        return new Promise(function (resolve) {
+            try { grandparent.GetNodeWithRights(myparent.domain, myparent.user, nodeid, function (node, rights, visible) { resolve({ node: node, rights: rights }); }); }
+            catch (e) { resolve({ node: null, rights: 0 }); }
+        })
+        .then(function (nr) {
+            if (nr.node == null || (nr.rights & obj.RELAY_RIGHTS) == 0) {
+                obj.logDenied(myparent.user, 'deviceLiveTab', { nodeid: nodeid }, 'the user has no remote control / relay rights on this device');
+                send(false); return;
+            }
+            var ctx = { nodeid: nr.node._id, meshid: nr.node.meshid };
+            return obj.canUse(myparent.user, 'deviceLiveTab', ctx).then(function (live) {
+                if (!live) { send(false); return; }
+                return obj.issueTicket(grandparent, ctx).then(function (ticket) { send(true, ticket); });
+            });
+        })
+        .catch(function (e) { console.log('EVENTLOG: access check failed: ' + ((e && e.message) || e)); send(false); });
     };
 
     obj.server_startup = function() {
@@ -301,8 +422,13 @@ module.exports.eventlog = function (parent) {
     };
 
     // called to notify the web server that there is a new tab in town
+    // The tab is only offered to users who hold "Event Log: Live Tab" for this device. Until the server has
+    // answered (see elRequestAccess / onAccess) the permission is unknown and counts as not granted, so the tab
+    // stays hidden. MeshCentral rebuilds the plugin tab strip on every device refresh and, when no plugin
+    // registers a tab, also hides its top-level Plugins tab.
     obj.registerPluginTab = function() {
-      if (!pluginHandler.eventlog.elIsSupported()) return { tabId: null, tabTitle: null };
+      var ph = pluginHandler.eventlog;
+      if (!ph.elIsSupported() || !ph.elCan('live')) return { tabId: null, tabTitle: null };
       return {
         tabTitle: "Event Log",
         tabId: "pluginEventLog"
@@ -626,7 +752,13 @@ body.night #pluginEventLog {
         var now = Date.now(), asked = ph._accessAsked;
         if (asked != null && asked.nodeid == currentNode._id && (now - asked.t) < 5000) return;   // one request per device and 5 s
         ph._accessAsked = { nodeid: currentNode._id, t: now };
-        meshserver.send({ action: 'plugin', plugin: 'eventlog', pluginaction: 'checkAccess', nodeid: currentNode._id, meshid: currentNode.meshid });
+        meshserver.send({ action: 'plugin', plugin: 'eventlog', pluginaction: 'checkAccess', nodeid: currentNode._id });
+    };
+    // The agent only answers live requests that carry a ticket the server issued after checking the permission (see
+    // sendAccess on the server). The ticket comes with every access answer and lives 2 minutes on the agent.
+    obj.elTicketOk = function() {
+        var ph = pluginHandler.eventlog, a = ph.elAccess;
+        return (ph.elCan('live') && typeof a.ticket == 'string' && a.ticket != '' && (Date.now() - a.t) < 100000);
     };
     obj.elRecheckAccess = function() {   // "Check again" in the notice: pick up a permission granted a moment ago
         var ph = pluginHandler.eventlog;
@@ -652,15 +784,58 @@ body.night #pluginEventLog {
         if (!known) ph.elRequestAccess();
         return false;
     };
+    // Adds the tab after the server's answer arrived, i.e. after the device refresh had already drawn without it
+    // (first visit to a device, or a permission granted while the page was open). registerPluginTab() from
+    // MeshCentral is not used here: it appends with innerHTML +=, which re-parses every plugin page already on
+    // screen and would drop the listeners and state of other plugins' tabs. Plain appends leave them untouched.
+    obj.elAddTab = function() {
+        var ph = pluginHandler.eventlog;
+        var heads = Q('p19headers'), pages = Q('p19pages');
+        if (heads == null || pages == null) return false;
+        var info = ph.registerPluginTab();
+        if (info.tabId == null || Q('p19ph-' + info.tabId) != null) return false;
+        var anyOn = (heads.querySelectorAll('span.on').length > 0);
+        heads.insertAdjacentHTML('beforeend', '<span id="p19ph-' + info.tabId + '" onclick="return pluginHandler.callPluginPage(\'' + info.tabId + '\', this);">' + info.tabTitle + '</span>');
+        pages.insertAdjacentHTML('beforeend', '<div id="' + info.tabId + '" style="display:none"></div>');
+        var plugins = Q('MainDevPlugins'); if (plugins != null) plugins.style.display = '';
+        // MeshCentral restores the last selected plugin tab right after the refresh hook returned, before this tab existed
+        var last = getstore('_curPluginPage', null);
+        if (last == info.tabId || !anyOn) pluginHandler.callPluginPage(info.tabId, Q('p19ph-' + info.tabId));
+        return true;
+    };
+    // Takes the tab off the screen (permission denied or revoked). Hides MeshCentral's Plugins tab too when this was
+    // the last plugin tab, and never leaves the user looking at an empty Plugins panel.
+    obj.elRemoveTab = function() {
+        var id = 'pluginEventLog';
+        var hdr = Q('p19ph-' + id), pg = Q(id);
+        if (hdr == null && pg == null) return;
+        var wasOn = (hdr != null && hdr.classList.contains('on'));
+        if (hdr != null && hdr.parentNode != null) hdr.parentNode.removeChild(hdr);
+        if (pg != null && pg.parentNode != null) pg.parentNode.removeChild(pg);
+        var heads = Q('p19headers');
+        var rest = (heads != null) ? heads.querySelectorAll('span') : [];
+        if (rest.length == 0) {
+            var plugins = Q('MainDevPlugins'); if (plugins != null) plugins.style.display = 'none';
+            if ((typeof xxcurrentView != 'undefined') && (xxcurrentView == 19)) go(10);   // 10 = the device General panel
+        } else if (wasOn) {
+            pluginHandler.callPluginPage(rest[0].id.substring(6), rest[0]);   // 'p19ph-'.length == 6
+        }
+    };
     obj.onAccess = function(server, message) {
         var ph = pluginHandler.eventlog, prev = ph.elAccess;
-        ph.elAccess = { nodeid: message.nodeid, live: (message.live === true) };
+        ph.elAccess = { nodeid: message.nodeid, live: (message.live === true), ticket: (typeof message.ticket == 'string') ? message.ticket : null, t: Date.now() };
         if (typeof currentNode == 'undefined' || currentNode == null || currentNode._id != message.nodeid) return;
-        if (prev != null && prev.nodeid == ph.elAccess.nodeid && prev.live == ph.elAccess.live && (Q('evlWrap') || Q('evlNotice'))) return;   // nothing changed: keep the tab as it is
-        if (!ph.elAccess.live) ph.elStopLive();
+        if (!ph.elAccess.live) { ph.elStopLive(); ph.elRemoveTab(); return; }   // no permission: the tab is not shown at all
+        ph.elAddTab();   // no-op when the refresh already drew the tab
+        var again = function() { try { pluginHandler.eventlog.elEnsureLive(); } catch (e) { } };   // opens the tunnel once there is a ticket; does nothing when it is already open
+        if (ph._liveDenied && ph.elTicketOk()) {   // the agent refused a request (ticket missing or expired): this answer carries a fresh one
+            ph._liveDenied = false;
+            setTimeout(function() { try { pluginHandler.eventlog.elRequestLive(null); } catch (e) { } }, 0);
+        }
+        if (prev != null && prev.nodeid == ph.elAccess.nodeid && prev.live == ph.elAccess.live && (Q('evlWrap') || Q('evlNotice'))) { setTimeout(again, 0); return; }   // permission unchanged: keep the tab as it is
         if (Q('evlWrap')) QH('pluginEventLog', '');   // rebuild the shell with the views this user may use
         ph.elEnsureShell();
-        setTimeout(function() { try { pluginHandler.eventlog.elEnsureLive(); } catch (e) { } }, 0);
+        setTimeout(again, 0);
     };
 
     obj.elEnsureShell = function() {
@@ -766,8 +941,13 @@ body.night #pluginEventLog {
     obj.elRenderFacets = function(fr) {
         var ph = pluginHandler.eventlog, st = ph.elState();
         var esc = EscapeHtml, h = '';
+        // Log and source names come from the endpoint (any local user can write a journald / event log entry with a name of
+        // their choosing). HTML-escaping is not enough inside an onclick attribute: the browser decodes the entities before it
+        // runs the script. So the handler gets an index into this list, never the text.
+        var names = ph._facetNames = { logs: [], sources: [] };
         var facet = function(kind, name, count, on) {
-            return '<div class=evlFacet role=button tabindex=0 onclick="return pluginHandler.eventlog.elToggleFacet(\'' + kind + '\',\'' + esc(name).replace(/'/g, '&apos;') + '\')">' +
+            var idx = names[kind].push(name) - 1;
+            return '<div class=evlFacet role=button tabindex=0 onclick="return pluginHandler.eventlog.elToggleFacet(\'' + kind + '\',' + idx + ')">' +
                    '<span class="cb' + (on ? ' on' : '') + '">' + (on ? '&#10003;' : '') + '</span><span class=t title="' + esc(name) + '">' + esc(name) + '</span><span class=n>' + count + '</span></div>';
         };
         var counts = fr.counts;
@@ -901,6 +1081,7 @@ body.night #pluginEventLog {
         var h = '';
         if (ph.livelog == null) h += '<span class=warn>&#9679; Agent not connected &mdash; live view resumes when it reconnects</span>';
         else if (st.paused) h += '<span class=warn>&#10074;&#10074; Paused' + (st.pending.length ? ' &middot; ' + st.pending.length + ' new buffered' : '') + '</span>';
+        else if (ph._liveDenied) h += '<span class=warn>&#9679; Waiting for the device to accept the live request &mdash; retrying</span>';
         else h += '<span class=live>&#9679; Live &middot; auto-refresh every 30 s</span>';
         h += '<span>Showing ' + (st._visible || 0) + ' of ' + (st._matching || 0) + (st.fold ? ' folded rows' : ' rows') + ' &middot; ' + st._total + ' events loaded' + (st._total - st._shown > 0 ? ' &middot; ' + (st._total - st._shown) + ' hidden by filters' : '') + '</span>';
         if (st.live.last) h += '<span>Last update <span class=evlMono>' + st.live.last.toLocaleTimeString() + '</span></span>';
@@ -979,8 +1160,11 @@ body.night #pluginEventLog {
         ph.elUpdate();
         return false;
     };
-    obj.elToggleFacet = function(kind, name) {
+    obj.elToggleFacet = function(kind, idx) {
         var ph = pluginHandler.eventlog, st = ph.elState();
+        if (kind != 'logs' && kind != 'sources') return false;
+        var name = (ph._facetNames != null && ph._facetNames[kind] != null) ? ph._facetNames[kind][Number(idx)] : undefined;   // see elRenderFacets
+        if (name === undefined) return false;
         var counts = ph.elFiltered().counts;
         var universe = Object.keys(kind == 'logs' ? counts.log : counts.source);
         if (st.filters[kind] == null) { st.filters[kind] = {}; universe.forEach(function(n) { st.filters[kind][n] = 1; }); }
@@ -1278,7 +1462,13 @@ body.night #pluginEventLog {
     obj.elExportCsv = function() {
         var ph = pluginHandler.eventlog, st = ph.elState();
         var fr = ph.elFiltered();
-        var q = function(v) { return '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"'; };
+        // Event text comes from the endpoint. A cell that starts with = + - @ (or a tab / carriage return) is run as a formula by
+        // Excel and LibreOffice, so it gets a leading apostrophe.
+        var q = function(v) {
+            var t = String(v == null ? '' : v);
+            if (/^[=+\-@\t\r]/.test(t)) t = "'" + t;
+            return '"' + t.replace(/"/g, '""') + '"';
+        };
         var lx = (st.os == 'linux');
         var lines = ['Level,Time,' + (lx ? 'Category' : 'Log') + ',Source,' + (lx ? 'PID' : 'EventId') + ',Message'];
         fr.rows.forEach(function(ev) {
@@ -1304,6 +1494,7 @@ body.night #pluginEventLog {
                 var cmd = { action: 'plugin', plugin: 'eventlog', pluginaction: 'getlivelogs', num: st.fold ? Math.min(1000, st.show * 4) : st.show };
                 if (since != null) cmd.since = since;
                 if (st.os == 'linux' && st.lsel) cmd.lsel = st.lsel;
+                if (ph.elAccess != null) cmd.ticket = ph.elAccess.ticket;   // the agent refuses a request without a valid ticket
                 ph.livelog.sendText(cmd);
             }
         } catch (e) { }
@@ -1315,9 +1506,10 @@ body.night #pluginEventLog {
         // timer is also where an orphaned tunnel gets cleaned up.
         if (!ph.elTabVisible()) { ph.elStopLive(); return; }
         if ((typeof document != 'undefined') && (document.hidden === true)) return; // browser tab in the background
-        ph.elRequestAccess();   // permissions can change while the tab is open (also stops Live when it is revoked)
+        ph.elRequestAccess();   // permissions can change while the tab is open (also stops Live when it is revoked); the answer renews the ticket
         if (!ph.elCan('live')) return;
         if (st.paused) return;
+        if (!ph.elTicketOk()) { ph._liveDenied = true; return; }   // e.g. the browser tab was in the background: onAccess sends the request when the new ticket arrives
         var newest = 0;
         st.live.events.forEach(function(ev) { if (ev.time > newest) newest = ev.time; });
         ph.elRequestLive(newest ? Math.floor(newest / 1000) : null);
@@ -1345,11 +1537,22 @@ body.night #pluginEventLog {
     // called when a new plugin message is received on the front end
     obj.fe_on_message = function(server, message) {
       var ph = pluginHandler.eventlog;
-      var data = JSON.parse(message);
+      var data = null;
+      try { data = JSON.parse(message); } catch (e) { return; }
+      if (data == null || typeof data != 'object') return;
       if (data.type == 'close') {
         if (ph.livelog) { ph.livelog.Stop(); ph.livelog = null; }
         return;
       }
+      if (data.denied === true) {
+        // the agent did not accept the ticket (expired, or the agent restarted): ask the server for a new one, at most every 15 s
+        var nowd = Date.now();
+        ph._liveDenied = true;
+        if (ph._deniedAt == null || (nowd - ph._deniedAt) > 15000) { ph._deniedAt = nowd; ph._accessAsked = null; ph.elRequestAccess(); }
+        ph.elRenderStatus();
+        return;
+      }
+      ph._liveDenied = false;
       if (!ph.elEnsureShell()) return;
       var st = ph.elState();
       if (data.caps) st.meta = { os: data.os || st.os, caps: data.caps };
@@ -1427,6 +1630,7 @@ body.night #pluginEventLog {
 
     obj.elStopLive = function() {
         var ph = pluginHandler.eventlog;
+        ph._liveDenied = false;
         if (ph.autoTimer != null) { clearInterval(ph.autoTimer); ph.autoTimer = null; }
         // clear the reference first: Stop() fires onStateChanged(0), which would otherwise stop it again
         var l = ph.livelog; ph.livelog = null;
@@ -1442,6 +1646,7 @@ body.night #pluginEventLog {
         if (!ph.elCan('live')) { ph.elStopLive(); return; }   // no permission for the Live tab: never open the tunnel
         ph.livelognode = currentNode;
         if (!ph.livelognode.conn) { ph.elStopLive(); ph.elRenderStatus(); return; }   // agent offline
+        if (ph.livelog == null && !ph.elTicketOk()) { ph.elRequestAccess(); return; }   // no ticket yet: onAccess calls this again when it arrives
         if (ph.livelog == null) {
             ph.livelog = CreateAgentRedirect(meshserver, ph.createRemoteEventLog(ph.fe_on_message), serverPublicNamePort, authCookie, authRelayCookie, domainUrl);
             ph.livelog.attemptWebRTC = attemptWebRTC;
@@ -1514,6 +1719,8 @@ body.night #pluginEventLog {
             grandparent = myparent[1];
             myparent = myparent[0];
         }
+        // rights:true / sessionid:true is how the agent recognises its own server (see the header of eventlog.js); a
+        // message that MeshCentral forwards on behalf of a user carries a numeric rights value and a string sessionid instead
         myparent.send(JSON.stringify({
             action: 'plugin',
             pluginaction: 'serviceCheck',
@@ -1522,8 +1729,10 @@ body.night #pluginEventLog {
             rights: true,
             sessionid: true
         }));
-        obj.db.getConfigFor(myparent.dbNodeKey, myparent.dbMeshKey)
+        Promise.resolve().then(function () { return obj.db.getConfigFor(myparent.dbNodeKey, myparent.dbMeshKey); })
         .then((cfgBlob) => {
+            var cfg = obj.configForAgent(cfgBlob);
+            if (cfg == null) return;
             myparent.send(JSON.stringify({
                 action: 'plugin',
                 pluginaction: 'setConfigBlob',
@@ -1531,127 +1740,104 @@ body.night #pluginEventLog {
                 nodeid: myparent.dbNodeKey,
                 rights: true,
                 sessionid: true,
-                cfg: cfgBlob
+                cfg: cfg
             }));
         })
         .catch((e) => console.log('EVENTLOG: could not send the config to ' + myparent.dbNodeKey + ': ' + (e.message || e)));
     };
 
-    // True when the session belongs to a MeshCentral administrator (same test as the admin page itself, admin.js)
-    obj.isPluginAdmin = function(myparent) {
-        try { return (myparent != null && myparent.user != null && (myparent.user.siteadmin & 0xFFFFFFFF) != 0); } catch (e) { return false; }
+    // ------------------------------------------------------------------
+    //  Messages from the browser
+    // ------------------------------------------------------------------
+    // Every message a logged-in user can send to this plugin ends up here (MeshCentral's `plugin` command), and nothing
+    // else does: agents send this plugin nothing any more. Each action is checked against the plugin permissions, and an
+    // action that is not listed is ignored. (MeshCentral can also forward a user's message straight to the agent
+    // - routeToNode - without involving this code; that is why the agent checks the origin itself.)
+    obj.serveraction = function(command, myparent, grandparent) {
+        if (command == null || myparent == null || myparent.user == null) return;
+        switch (command.pluginaction) {
+            case 'checkAccess': obj.sendAccess(myparent, command, grandparent); break;
+            case 'adminSaveConfig':
+            case 'adminDeleteConfig':
+            case 'adminAssignConfig': obj.adminAction(command, myparent); break;
+            default: break;
+        }
     };
 
-    // data was sent to server from the client. do something with it.
-    // Entry point for plugin messages. User-initiated actions are checked against the plugin permissions first;
-    // agent traffic (no user) and the admin actions (own check, isPluginAdmin) pass straight through.
-    obj.serveraction = function(command, myparent, grandparent) {
-        if (myparent == null || myparent.user == null) return obj._serveraction(command, myparent, grandparent);
-        if (command.pluginaction == 'checkAccess') { obj.sendAccess(myparent, command, grandparent); return; }
-        var perm = obj.ACTION_PERMISSION[command.pluginaction];
-        if (perm == null) return obj._serveraction(command, myparent, grandparent);
-        obj.canUse(myparent.user, perm, { nodeid: command.nodeid, meshid: command.meshid }).then(function (ok) {
-            if (ok) { try { obj._serveraction(command, myparent, grandparent); } catch (e) { console.log('PLUGIN: eventlog: serveraction error: ', e); } return; }
-            obj.sendAccess(myparent, command, grandparent);   // refused: the tab learns it has no access
+    // The plugin admin actions need "Event Log: Manage Config" (global level), not merely some site administrator right.
+    obj.adminAction = function(command, myparent) {
+        var sendAdmin = function(o) { try { o.action = 'plugin'; o.plugin = 'eventlog'; myparent.ws.send(JSON.stringify(o)); } catch (e) { } };
+        var fail = function(msg) { sendAdmin({ method: 'adminSaveFailed', error: msg }); };
+        return obj.canUse(myparent.user, 'manageConfig', {}).then(function (allowed) {
+            if (!allowed) { fail('You do not have the "Event Log: Manage Config" permission.'); return; }
+            if (command.pluginaction == 'adminSaveConfig') return obj.adminSave(command, sendAdmin, fail);
+            if (command.pluginaction == 'adminDeleteConfig') return obj.adminDelete(command, sendAdmin, fail);
+            if (command.pluginaction == 'adminAssignConfig') return obj.adminAssign(command, myparent, sendAdmin, fail);
+        })
+        .catch(function (e) {
+            var msg = String((e && e.message) || e).substring(0, 200);
+            console.log('EVENTLOG: admin action ' + command.pluginaction + ' failed: ' + msg);
+            fail(msg);
         });
     };
-    obj._serveraction = function(command, myparent, grandparent) {
-      var myobj = {};
-      myobj.parent = myparent;
-
-      if (command.uid) { // check to see if config is valid/current, if not, send update
-        // This runs for every agent message carrying a uid (once per node per minute). On a SQL
-        // backend these promises reject while the database is unreachable, and an unhandled
-        // rejection terminates the MeshCentral process - so every path here is caught.
-        obj.db.checkConfigAuth(command.uid)
-        .then((cnt) => {
-          if (cnt != 0) return null;
-          return obj.db.getConfigFor(myparent.dbNodeKey, myparent.dbMeshKey)
-          .then((cfgBlob) => {
-            myparent.send(JSON.stringify({
-                action: 'plugin',
-                pluginaction: 'setConfigBlob',
-                plugin: 'eventlog',
-                nodeid: myparent.dbNodeKey,
-                rights: true,
-                sessionid: true,
-                cfg: cfgBlob
-            }));
-          });
-        })
-        .catch((e) => console.log('EVENTLOG: could not refresh the endpoint config: ' + (e.message || e)));
-      }
-
-      switch (command.pluginaction) {
-        case 'sendlog': {
-          command.method = 'fe_on_message';
-          if (command.sessionid != null) {
-              if (typeof command.sessionid != 'string') break;
-              var splitsessionid = command.sessionid.split('/');
-              // Check that we are in the same domain and the user has rights over this node.
-              if ((splitsessionid[0] == 'user') && (splitsessionid[1] == myobj.parent.domain.id)) {
-                  // See if the session is connected. If so, go ahead and send this message to the target node
-                  var ws = grandparent.wssessions2[command.sessionid];
-                  if (ws != null) {
-                      command.nodeid = parent.dbNodeKey; // Set the nodeid, required for responses.
-                      delete command.sessionid;       // Remove the sessionid, since we are sending to that sessionid, so it's implyed.
-                      try { ws.send(JSON.stringify(command)); } catch (ex) { }
-                  }
-              }
-          }
-          break;
-        }
-        case 'adminSaveConfig': {
-            // Every outcome is reported back to the admin page, so it can show whether the save worked.
-            var sendAdmin = function(o) { try { o.action = 'plugin'; o.plugin = 'eventlog'; myobj.parent.ws.send(JSON.stringify(o)); } catch (e) { } };
-            if (!obj.isPluginAdmin(myparent)) { sendAdmin({ method: 'adminSaveFailed', error: 'Administrator rights are required to change the configuration.' }); break; }
-            var opts = {...command.opts, ...{}};
-            var isDefault = (command.id == '_default');
+    obj.findConfigSet = function(id) {
+        return obj.db.getAllConfigSets().then(function (sets) {
+            var found = null;
+            (sets || []).forEach(function (st) { if (String(st._id) == id) found = st; });
+            return found;
+        });
+    };
+    // Every outcome is reported back to the admin page, so it can show whether the save worked.
+    obj.adminSave = function(command, sendAdmin, fail) {
+        var id = command.id;
+        if (id !== '_default' && id !== '_new' && !(typeof id == 'string' && obj.ID_RE.test(id))) { fail('The configuration id is not valid.'); return; }
+        var r = obj.cleanConfigSet(command.opts, true);
+        if (r.error != null) { fail(r.error); return; }
+        var opts = r.cfg;   // only the known fields: nothing else the browser sent reaches the database
+        var isDefault = (id == '_default');
+        var exists = (isDefault || id == '_new') ? Promise.resolve(true) : obj.findConfigSet(id).then(function (found) { return found != null; });
+        return exists.then(function (ok) {
+            if (!ok) { fail('That configuration no longer exists.'); return; }
             var saved = isDefault
                 ? obj.db.updateDefaultConfig(opts).then(function () { return ''; })
-                : obj.db.updateConfig(command.id, opts).then(function (d) { return (d != null && d.insertedId) || command.id; });
-            saved
-            .then(function (savedId) {
+                : obj.db.updateConfig(id, opts).then(function (d) { return (d != null && d.insertedId) || id; });
+            return saved.then(function (savedId) {
                 return obj.db.getAllConfigSets().then(function (sets) {
                     sendAdmin({ method: 'adminUpdateConfigSets', sets: sets, selected: savedId, saved: true, defaultSet: isDefault, name: opts.name });
                 });
-            })
-            .catch(function (e) {
-                console.log('EVENTLOG: Something went wrong saving the config: ' + ((e && e.message) || e));
-                sendAdmin({ method: 'adminSaveFailed', error: String((e && e.message) || e).substring(0, 200) });
             });
-            break;
+        });
+    };
+    obj.adminDelete = function(command, sendAdmin, fail) {
+        var id = command.id;
+        if (!(typeof id == 'string' && obj.ID_RE.test(id))) { fail('The configuration id is not valid.'); return; }
+        return obj.findConfigSet(id).then(function (found) {
+            if (found == null) { fail('That configuration no longer exists.'); return; }
+            if (found.default === true) { fail('The default set can only be changed, not deleted.'); return; }
+            return obj.db.deleteConfigSet(id).then(function () { sendAdmin({ method: 'adminConfigDeleted', id: id }); });
+        });
+    };
+    obj.adminAssign = function(command, myparent, sendAdmin, fail) { // configId, selection
+        var configId = command.configId, sel = command.selection;
+        var domainId = (myparent.domain != null && myparent.domain.id != null) ? myparent.domain.id : '';
+        if (!Array.isArray(sel) || sel.length > 5000) { fail('The selection is not valid.'); return; }
+        for (var i = 0; i < sel.length; i++) {
+            var m = (typeof sel[i] == 'string') ? obj.ASSET_RE.exec(sel[i]) : null;
+            if (m == null || m[2] != domainId) { fail('The selection is not valid.'); return; }
         }
-        case 'adminDeleteConfig': {
-            if (!obj.isPluginAdmin(myparent)) break;
-            obj.db.deleteConfigSet(command.id)
-            .then((d) => {
-              var x = { action: "plugin", plugin: "eventlog", method: "adminConfigDeleted", id: command.id };
-              myobj.parent.ws.send(JSON.stringify(x));
-            })
-            .catch((e) => console.log('EVENTLOG: Something went wrong deleting the config'));
-            break;
-        }
-        case 'adminAssignConfig': { // configId, nodes, meshes
-            if (!obj.isPluginAdmin(myparent)) break;
-            obj.db.assignConfig(command.configId, command.selection)
-            .then(obj.db.getConfigAssignments)
-            .then((d) => {
-              var configAssignments = [];
-              d.forEach((s) => {
-                configAssignments.push({ asset: s.asset, configId: s.configId });
-              });
-              var x = { action: "plugin", plugin: "eventlog", method: "setsAssigned", data: configAssignments};
-              myobj.parent.ws.send(JSON.stringify(x));
-            })
-            .catch((e) => console.log('EVENTLOG: Something went wrong assigning the config: ', e));
-            break;
-        }
-        default: {
-          break;
-        }
-      }
-    }
+        var known = (configId === '' || configId === '_clear') ? Promise.resolve(true)
+                  : ((typeof configId == 'string' && obj.ID_RE.test(configId)) ? obj.findConfigSet(configId).then(function (f) { return f != null; }) : Promise.resolve(false));
+        return known.then(function (ok) {
+            if (!ok) { fail('That configuration no longer exists.'); return; }
+            return obj.db.assignConfig(configId, sel)
+            .then(function () { return obj.db.getConfigAssignments(); })
+            .then(function (d) {
+                var configAssignments = [];
+                d.forEach(function (a) { configAssignments.push({ asset: a.asset, configId: a.configId }); });
+                sendAdmin({ method: 'setsAssigned', data: configAssignments });
+            });
+        });
+    };
 
     return obj;
 };

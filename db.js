@@ -42,12 +42,13 @@ function installShared(obj) {
         })
         .then(function (configId) {
             return obj.getAllConfigSets().then(function (sets) {
-                var configBlob = null;
+                var configBlob = null, defaultBlob = null;
                 (sets || []).forEach(function (s) {
-                    if (configId == 'default' && s.default === true) configBlob = s;
-                    else if (s._id == configId) configBlob = s;
+                    if (s.default === true) defaultBlob = s;
+                    if (configId != 'default' && s._id == configId) configBlob = s;
                 });
-                return configBlob;
+                // 'default', or an assignment whose set has since been deleted
+                return (configBlob != null) ? configBlob : defaultBlob;
             });
         });
     };
@@ -133,13 +134,11 @@ module.exports.CreateDB = function(meshserver) {
 
           obj.updateDefaultConfig = function(args) {
               args.type = 'configSet';
-              args.uid = Math.random().toString(32).replace('0.', '');
               return obj.settingsFile.updateOne({default: true}, { $set: args }, {upsert: true});
           };
           obj.updateConfig = function(id, args) {
               if (args._id != null) delete args._id;
               args.type = "configSet";
-              args.uid = Math.random().toString(32).replace('0.', '');
               if (id == '_new') return obj.settingsFile.insertOne(args);
               var mdb = loadModule(['mongodb']);
               id = (typeof mdb.ObjectID == 'function') ? mdb.ObjectID(id) : new mdb.ObjectId(id);
@@ -174,9 +173,6 @@ module.exports.CreateDB = function(meshserver) {
           obj.getConfigAssignments = function() {
               return obj.settingsFile.find( { type: "assignedConfig" } ).project( { _id: 0, asset: 1, configId: 1 } ).toArray();
           }
-          obj.checkConfigAuth = function(uid) {
-            return obj.settingsFile.countDocuments( { type: "configSet", uid: uid } );
-          }
 
           obj.checkForDefault();
     });
@@ -191,7 +187,6 @@ module.exports.CreateDB = function(meshserver) {
 
         obj.updateDefaultConfig = function(args) {
             args.type = 'configSet';
-            args.uid = Math.random().toString(32).replace('0.', '');
             // NeDB's classic update() returns undefined, not a promise - wrap it so callers can .then()
             return new Promise(function(resolve, reject) {
                 obj.settingsFile.update({default: true}, { $set: args }, {upsert: true}, function(err, numAffected) {
@@ -203,7 +198,6 @@ module.exports.CreateDB = function(meshserver) {
             return new Promise(function(resolve, reject) {
                 if (args._id != null) delete args._id;
                 args.type = "configSet";
-                args.uid = Math.random().toString(32).replace('0.', '');
                 if (id == '_new') {
                     obj.settingsFile.insert(args, function(err, newDocs) {
                         if (err) { reject(err); return; }
@@ -260,13 +254,6 @@ module.exports.CreateDB = function(meshserver) {
                   resolve(docs || []);
                 });
             });
-        }
-        obj.checkConfigAuth = function(uid) {
-          return new Promise(function(resolve, reject) {
-              obj.settingsFile.count( { type: "configSet", uid: uid } , function(err, count){
-                  resolve(count);
-              });
-          });
         }
 
         obj.checkForDefault();
